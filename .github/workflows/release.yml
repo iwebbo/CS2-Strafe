@@ -1,0 +1,179 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # --- À ajuster si besoin ---
+  EXE_DIR: exe
+  EXE_PREFIX: cs2strafe-x86_64
+  PRODUCT: CS2 Strafe
+
+jobs:
+  release:
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version
+        id: version
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          if [[ "${VERSION}" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+          CARGO_VERSION="$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [ "${CARGO_VERSION}" != "${VERSION%%-*}" ]; then
+            echo "::warning::Cargo.toml version=${CARGO_VERSION} ≠ tag ${VERSION}"
+          fi
+
+      # L'exe doit déjà être dans le commit taggé : échec explicite sinon.
+      - name: Locate and verify executable
+        id: exe
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          EXE="${EXE_DIR}/${EXE_PREFIX}-${VERSION}.exe"
+          if [ ! -f "${EXE}" ]; then
+            echo "::error::${EXE} introuvable dans le commit ${GITHUB_SHA}. Pousse l'exe (${EXE}) AVANT le tag."
+            echo "Fichiers présents dans ${EXE_DIR}/ :"; ls -la "${EXE_DIR}" 2>/dev/null || echo "(dossier absent)"
+            exit 1
+          fi
+          if [ "$(head -c 2 "${EXE}")" != "MZ" ]; then
+            echo "::error::${EXE} n'est pas un exécutable Windows (signature MZ absente) — fichier corrompu ou pointeur Git LFS ?"
+            exit 1
+          fi
+          # Garde : l'exe doit contenir la GUI (même contrôle que Jenkins)
+          if ! grep -a -q "(features: demo+gui" "${EXE}"; then
+            echo "::error::${EXE} compilé sans la feature gui"
+            exit 1
+          fi
+          SIZE=$(stat -c %s "${EXE}")
+          if [ "${SIZE}" -ge $((100*1024*1024)) ]; then
+            echo "::error::${EXE} dépasse 100 Mo (limite GitHub)."
+            exit 1
+          fi
+          mkdir -p dist
+          cp "${EXE}" "dist/$(basename "${EXE}")"
+          (cd dist && sha256sum "$(basename "${EXE}")" | tee SHA256SUMS)
+          SHA="$(cut -d' ' -f1 dist/SHA256SUMS)"
+          {
+            echo "name=$(basename "${EXE}")"
+            echo "sha256=${SHA}"
+            echo "size_mb=$(( SIZE / 1024 / 1024 ))"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Extract changelog section
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          : > changelog_section.md
+          if [ -f CHANGELOG.md ]; then
+            awk -v v="$VERSION" '
+              /^## / {
+                if (found) exit
+                h = $0
+                sub(/^## +/, "", h)
+                gsub(/\[|\]/, "", h)
+                sub(/^[Vv]ersion +/, "", h)
+                sub(/^[vV]\.?/, "", h)
+                split(h, a, " ")
+                if (a[1] == v) { found = 1; next }
+              }
+              found { print }
+            ' CHANGELOG.md > changelog_section.md
+          fi
+          if ! grep -q '[^[:space:]]' changelog_section.md; then
+            echo "::warning::Aucune section pour la version ${VERSION} dans CHANGELOG.md"
+            echo "_No changelog entry for this version._" > changelog_section.md
+          fi
+          cat changelog_section.md
+
+      - name: Build release notes
+        env:
+          TAG: ${{ github.ref_name }}
+          EXE_NAME: ${{ steps.exe.outputs.name }}
+          EXE_SHA: ${{ steps.exe.outputs.sha256 }}
+        run: |
+          FENCE='```'
+          BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          PREV="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
+
+          {
+            cat changelog_section.md
+            cat <<EOF
+
+          ---
+
+          ## Download
+
+          Windows 10 / 11 (x64), single executable, no installer. Requires the Microsoft Edge WebView2 runtime
+          (preinstalled on Windows 11). Double-click or drop a \`.dem\` on the exe to open the GUI.
+
+          Video generation (.dem → MP4) needs Steam running, CS2 closed, and the tools next to the exe:
+          \`tools\\hlae\\HLAE.exe\` and \`tools\\ffmpeg\\ffmpeg.exe\`.
+
+          - [${EXE_NAME}](${BASE}/${EXE_NAME})
+          - [SHA256SUMS](${BASE}/SHA256SUMS)
+
+          SHA-256: \`${EXE_SHA}\`
+
+          ${FENCE}powershell
+          Invoke-WebRequest -Uri "${BASE}/${EXE_NAME}" -OutFile "${EXE_NAME}"
+          (Get-FileHash "${EXE_NAME}" -Algorithm SHA256).Hash.ToLower()
+          .\\${EXE_NAME} version
+          ${FENCE}
+
+          Guide: https://github.com/${GITHUB_REPOSITORY}
+          EOF
+            if [ -n "${PREV}" ]; then
+              echo
+              echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV}...${TAG}"
+            fi
+          } > RELEASE_NOTES.md
+
+          cat RELEASE_NOTES.md
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ env.PRODUCT }} ${{ steps.version.outputs.version }}
+          body_path: RELEASE_NOTES.md
+          draft: false
+          prerelease: ${{ steps.version.outputs.prerelease == 'true' }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/${{ steps.exe.outputs.name }}
+            dist/SHA256SUMS
+
+      - name: Summary
+        run: |
+          {
+            echo "## Release ${GITHUB_REF_NAME}"
+            echo
+            echo "- Version: ${{ steps.version.outputs.version }}"
+            echo "- Pre-release: ${{ steps.version.outputs.prerelease }}"
+            echo "- Asset: ${{ steps.exe.outputs.name }} (${{ steps.exe.outputs.size_mb }} MB)"
+            echo "- SHA-256: ${{ steps.exe.outputs.sha256 }}"
+            echo "- ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${GITHUB_REF_NAME}"
+          } >> "$GITHUB_STEP_SUMMARY"
