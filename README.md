@@ -97,7 +97,7 @@ Name, version and icon: `display-name` in `[package.metadata.cs2strafe]`, `versi
 ---
 ### Demo
 > **Screenshots**:
-
+![AnalyseVideo](docs/gui-video-vita.png)
 ![Analyze](docs/gui-analyze-en.png)
 ![Generate](docs/gui-generer-sombre.png)
 ![3D view](docs/gui-vue3d.png)
